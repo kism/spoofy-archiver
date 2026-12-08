@@ -3,10 +3,11 @@
 import base64
 import json
 import os
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-import spotipy
 from dotenv import load_dotenv
 from librespot.core import Session
 from librespot.mercury import MercuryClient
@@ -23,55 +24,67 @@ logger = get_logger(__name__)
 SERVICE_NAME_UPPER = SERVICE_NAME.upper()
 
 
-def login_oauth() -> Session | None:
-    """Login to Spoofy using OAuth."""
+SCOPES = [
+    "playlist-read",
+    "playlist-read-collaborative",
+    "playlist-read-private",
+    "playlist-modify-private",
+    "playlist-modify-public",
+    "streaming",
+    "user-follow-modify",
+    "user-follow-read",
+    "user-library-modify",
+    "user-library-read",
+    "user-top-read",
+]
+WEB_API_CACHE_FILE = SAVED_CREDENTIALS_FILE.parent / "web_api_token.cache"
+
+
+def _pkce(client_id: str, redirect_uri: str, cache_path: Path) -> SpotifyPKCE:
     # https://github.com/spotipy-dev/spotipy
-    scopes = [
-        "playlist-read",
-        "playlist-read-collaborative",
-        "playlist-read-private",
-        "playlist-modify-private",
-        "playlist-modify-public",
-        "streaming",
-        "user-follow-modify",
-        "user-follow-read",
-        "user-library-modify",
-        "user-library-read",
-        "user-top-read",
-    ]
-
-    load_dotenv()
-
-    client_id = os.environ.get("SPOTIPY_CLIENT_ID")
-    redirect_uri = os.environ.get("SPOTIPY_REDIRECT_URI")
-
-    if not client_id or not redirect_uri:
-        logger.info(
-            "No client_id or redirect_uri found in environment variables, using desktop client id, you may get throttled."  # noqa: E501
-        )
-        client_id = CLIENT_ID
-        redirect_uri = "http://127.0.0.1:8898/login"
-    else:
-        logger.info("Using custom client as defined in environment variables.")
-
-    spotipy_cache_path = Path("spotipy.cache")
-    auth_manager = SpotifyPKCE(
+    return SpotifyPKCE(
         client_id=client_id,
         redirect_uri=redirect_uri,
-        scope=" ".join(scopes),
-        cache_path=spotipy_cache_path,
+        scope=" ".join(SCOPES),
+        cache_path=cache_path,
+        # ponytail: no GUI on linux -> print URL instead of webbrowser picking lynx
+        open_browser=sys.platform != "linux" or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
     )
 
-    sp = spotipy.Spotify(auth_manager=auth_manager)
 
-    logger.info("Logging in with OAuth...")
+def web_api_token_getter() -> Callable[[], str] | None:
+    """Token getter for the Web API using the custom client from the environment, None if not configured.
+
+    The desktop client id's Web API quota is shared and constantly rate limited, a custom client has its own.
+    The token is cached and refreshed by spotipy, so the browser login only happens once.
+    """
+    load_dotenv()
+    client_id = os.environ.get("SPOTIPY_CLIENT_ID")
+    redirect_uri = os.environ.get("SPOTIPY_REDIRECT_URI")
+    if not client_id or not redirect_uri:
+        logger.info("No custom client in environment, using the desktop client for the Web API, expect throttling.")
+        return None
+
+    logger.info("Using custom client from environment variables for the Web API.")
+    WEB_API_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    auth_manager = _pkce(client_id, redirect_uri, WEB_API_CACHE_FILE)
+    auth_manager.get_access_token()  # Do the interactive login now, not halfway through a run.
+    return auth_manager.get_access_token
+
+
+def login_oauth() -> Session | None:
+    """Login to Spoofy using OAuth, with the desktop client id since librespot's Login5 requires it."""
+    spotipy_cache_path = Path("spotipy.cache")
+    auth_manager = _pkce(CLIENT_ID, "http://127.0.0.1:8898/login", spotipy_cache_path)
+
+    logger.info("Logging in to librespot with OAuth...")
     credentials = auth_manager.get_access_token()
     credentials_b64 = base64.b64encode(credentials.encode()).decode()
-    user_name = sp.me()["id"]
-    logger.info("Logged in as: %s", user_name)
 
+    # No sp.me(): the shared desktop client id is heavily rate limited on the Web API,
+    # and the AP fills in the canonical username itself.
     saved_credentials = {
-        "username": user_name,
+        "username": "",
         "credentials": credentials_b64,
         "type": f"AUTHENTICATION_{SERVICE_NAME_UPPER}_TOKEN",
         "source": "oauth",

@@ -5,8 +5,12 @@ from pathlib import Path
 
 import requests
 from librespot.core import Session
+from requests.adapters import HTTPAdapter
+from urllib3 import BaseHTTPResponse
+from urllib3.util import Retry
 
 from spoofy_archiver.services.api_cache import SpoofyAPICacheDB
+from spoofy_archiver.services.login import web_api_token_getter
 from spoofy_archiver.services.metadata import (
     AlbumListResult,
     MetadataAlbum,
@@ -15,11 +19,27 @@ from spoofy_archiver.services.metadata import (
     MetadataTrack,
     MetadataTrackList,
 )
-from spoofy_archiver.utils import cli_newline, get_logger
+from spoofy_archiver.utils import SERVICE_NAME, cli_newline, get_logger
 
 from .constants import API_URL
 
 logger = get_logger(__name__)
+
+
+# ponytail: shared desktop client id gets 429s, sleep for Retry-After and retry.
+# Upgrade path: use a custom client's token for the Web API if this is still too slow.
+class _LoggingRetry(Retry):
+    def sleep_for_retry(self, response: BaseHTTPResponse) -> bool:
+        logger.warning(
+            "HTTP %s from %s API, waiting %ss", response.status, SERVICE_NAME, self.get_retry_after(response)
+        )
+        return super().sleep_for_retry(response)
+
+
+_http = requests.Session()
+_http.mount(
+    "https://", HTTPAdapter(max_retries=_LoggingRetry(total=5, status_forcelist=[429, 502, 503], backoff_factor=1))
+)
 
 
 class SpoofyAPISession:
@@ -33,14 +53,21 @@ class SpoofyAPISession:
 
         output_directory.mkdir(parents=True, exist_ok=True)
         self.cache_db = SpoofyAPICacheDB(output_directory / "spoofy-archiver_api_cache.duckdb")
+        self._web_api_token = web_api_token_getter()
+
+    def _token(self, scope: str) -> str:
+        """Web API bearer token: the custom client's if configured, else librespot's (desktop client)."""
+        if self._web_api_token:
+            return self._web_api_token()
+        return self.session.tokens().get(scope)
 
     def get_playlist_tracks(self, playlist_id: str) -> list[str]:
         """Get the tracks from a playlist."""
         playlist_api = f"{API_URL}/playlists/{playlist_id}/tracks"
-        bearer_token = self.session.tokens().get("playlist-read-private")
+        bearer_token = self._token("playlist-read-private")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
-        request = requests.get(playlist_api, headers=headers, timeout=5)
+        request = _http.get(playlist_api, headers=headers, timeout=5)
         playlist_info = MetadataTrackList(**json.loads(request.content))
 
         tracks = []
@@ -65,10 +92,10 @@ class SpoofyAPISession:
         my_liked_albums_api = f"{API_URL}/me/albums?limit=50"
         logger.debug("Fetching album info")
         while True:  # We need to go through pages
-            bearer_token = self.session.tokens().get("user-library-read")
+            bearer_token = self._token("user-library-read")
             headers = {"Authorization": f"Bearer {bearer_token}"}
 
-            response = requests.get(my_liked_albums_api, headers=headers, timeout=5)
+            response = _http.get(my_liked_albums_api, headers=headers, timeout=5)
             response.raise_for_status()  # Ensure we handle HTTP errors
 
             my_liked_albums_info = AlbumListResult(**json.loads(response.content))
@@ -109,10 +136,10 @@ class SpoofyAPISession:
             return album_cache
 
         album_api = f"{API_URL}/albums/{album_id}"
-        bearer_token = self.session.tokens().get("user-library-read")
+        bearer_token = self._token("user-library-read")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
-        request = requests.get(album_api, headers=headers, timeout=5)
+        request = _http.get(album_api, headers=headers, timeout=5)
         album_info = MetadataAlbum(**json.loads(request.content))
 
         self.cache_db.insert_replace_album(album_id, album_info)
@@ -126,10 +153,10 @@ class SpoofyAPISession:
             return artist_cache
 
         artist_api = f"{API_URL}/artists/{artist_id}"
-        bearer_token = self.session.tokens().get("user-library-read")
+        bearer_token = self._token("user-library-read")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
-        request = requests.get(artist_api, headers=headers, timeout=5)
+        request = _http.get(artist_api, headers=headers, timeout=5)
         artist_info = MetadataArtist(**json.loads(request.content))
 
         self.cache_db.insert_replace_artist(artist_id, artist_info)
@@ -140,11 +167,11 @@ class SpoofyAPISession:
         """Get all the albums for an artist."""
         artist_albums = []
         artist_albums_api = f"{API_URL}/artists/{artist_id}/albums?limit=50"
-        bearer_token = self.session.tokens().get("user-library-read")
+        bearer_token = self._token("user-library-read")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
         while True:  # We need to go through pages
-            response = requests.get(artist_albums_api, headers=headers, timeout=5)
+            response = _http.get(artist_albums_api, headers=headers, timeout=5)
             artist_albums_info: AlbumListResult = AlbumListResult(**json.loads(response.content))
 
             for album_result in artist_albums_info.items:
@@ -161,10 +188,10 @@ class SpoofyAPISession:
     def get_playlist_name_from_id(self, playlist_id: str) -> str:
         """Get the playlist name from the playlist ID."""
         playlist_api = f"{API_URL}/playlists/{playlist_id}"
-        bearer_token = self.session.tokens().get("playlist-read-private")
+        bearer_token = self._token("playlist-read-private")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
-        request = requests.get(playlist_api, headers=headers, timeout=5)
+        request = _http.get(playlist_api, headers=headers, timeout=5)
         playlist_info = MetadataPlaylist(**json.loads(request.content))
 
         return playlist_info.name
@@ -177,10 +204,10 @@ class SpoofyAPISession:
             return track_cache
 
         track_api = f"{API_URL}/tracks/{track_id}"
-        bearer_token = self.session.tokens().get("user-library-read")
+        bearer_token = self._token("user-library-read")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
-        response = requests.get(track_api, headers=headers, timeout=5)
+        response = _http.get(track_api, headers=headers, timeout=5)
 
         logger.info(json.dumps(response.json()))
 
@@ -203,7 +230,7 @@ class SpoofyAPISession:
         logger.info("Liking album: %s by %s", album.name, album.get_first_album_artist_str())
 
         like_album_api = f"{API_URL}/me/albums?ids={album_id}"
-        bearer_token = self.session.tokens().get("user-library-modify")
+        bearer_token = self._token("user-library-modify")
         headers = {"Authorization": f"Bearer {bearer_token}"}
 
         requests.put(like_album_api, headers=headers, timeout=5)

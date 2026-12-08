@@ -1,6 +1,6 @@
 """Spoofy API cache database."""
 
-import datetime
+import datetime as dt
 import json
 from pathlib import Path
 
@@ -95,7 +95,7 @@ class SpoofyAPICacheDB:
         except TypeError:
             return None
 
-        if (datetime.datetime.now() - last_updated).total_seconds() / 3600 > 1:
+        if (dt.datetime.now() - last_updated).total_seconds() / 3600 > 1:
             logger.info("Liked albums cache is over one hour old")
             if not stale_cache_okay:
                 return None
@@ -130,7 +130,7 @@ class SpoofyAPICacheDB:
         """Insert a list of liked albums into the cache."""
         self.conn.execute(
             "INSERT OR REPLACE INTO liked_albums (user_id, last_updated, album_list) VALUES (?, ?, ?)",
-            [user_id, datetime.datetime.now(), json.dumps(liked_album_list)],
+            [user_id, dt.datetime.now(), json.dumps(liked_album_list)],
         )
 
     def delete_liked_album_list(self, user_id: str) -> None:
@@ -148,7 +148,7 @@ class SpoofyAPICacheDB:
         for result in liked_albums_results:
             liked_album_list = json.loads(result[2])
             user_id = result[0]
-            last_updated = datetime.datetime.strftime(result[1], "%Y-%m-%d %H:%M:%S")
+            last_updated = dt.datetime.strftime(result[1], "%Y-%m-%d %H:%M:%S")
             n_albums = len(liked_album_list)
 
             first_album_listed = None
